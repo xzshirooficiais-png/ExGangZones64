@@ -5,20 +5,46 @@
 MYMOD(net.custom.exgangzones64, ExGangZones64, 1.0, Custom)
 NEEDGAME(com.rockstargames.gtasa)
 
+// Mirrors the real CZoneInfo in libGTASA.so (validated against the GTA-Reversed
+// source, VALIDATE_SIZE(CZoneInfo, 0x11)). The byte at +0x0F is a packed bitfield:
+//     PopType : 5   (bits 0..4)
+//     RadarMode : 2 (bits 5..6)   <- 0 = none, 1 = solid semi-transparent box, 2 = flashing (active war)
+//     IsNoCops : 1 (bit 7)
+// The byte at +0x10 holds PopRaces in its low 4 bits.
 #pragma pack(push, 1)
 struct CZoneInfo
 {
     uint8_t GangDensity[10];   // 0=Ballas, 1=Grove, 2=Vagos, 3=Rifa, 4=DaNang, 5=Mafia, 6=Triads, 7=Aztecas
     uint8_t DrugDealerCounter; // +0x0A
-    uint8_t R;                 // +0x0B
-    uint8_t G;                 // +0x0C
-    uint8_t B;                 // +0x0D
-    uint8_t A;                 // +0x0E (RadarAlpha)
-    uint8_t Flags1;            // +0x0F (bits 0..1 = RadarMode: 0=none, 1=solid, 2=flashing)
-    uint8_t Flags2;            // +0x10
+    uint8_t R;                 // +0x0B (ZoneColor.r)
+    uint8_t G;                 // +0x0C (ZoneColor.g)
+    uint8_t B;                 // +0x0D (ZoneColor.b)
+    uint8_t A;                 // +0x0E (ZoneColor.a / radar alpha)
+    uint8_t Flags1;            // +0x0F: PopType:5 | RadarMode:2 | IsNoCops:1
+    uint8_t Flags2;            // +0x10: PopRaces:4
 };
 #pragma pack(pop)
 static_assert(sizeof(CZoneInfo) == 0x11, "CZoneInfo must be 17 bytes");
+
+// --- RadarMode helpers -------------------------------------------------------
+// RadarMode occupies bits 5..6 of Flags1. The previous code masked 0x03 (the low
+// bits of PopType) instead of 0x60, which corrupted PopType and left RadarMode at
+// whatever vanilla FillZonesWithGangColours had set it to. Vanilla computes
+// RadarMode only from Ballas+Grove+Vagos density, so any zone that has *only* an
+// extra gang ended up with RadarMode == 0 -> CRadar::DrawRadarGangOverlay skipped
+// it (`if (!info->RadarMode ...) continue;`) and no box was ever drawn. Using the
+// correct mask makes the extra-gang zones actually render.
+static const uint8_t kRadarMode_Shift = 5;
+static const uint8_t kRadarMode_Mask  = 0x60; // bits 5..6
+
+static inline uint8_t GetRadarMode(uint8_t flags1)
+{
+    return (uint8_t)((flags1 & kRadarMode_Mask) >> kRadarMode_Shift);
+}
+static inline void SetRadarMode(uint8_t& flags1, uint8_t mode)
+{
+    flags1 = (uint8_t)((flags1 & ~kRadarMode_Mask) | ((mode & 0x03) << kRadarMode_Shift));
+}
 
 static const uint8_t kGangRGB[8][3] = {
     { 200,   0, 200 }, // 0: Ballas (Purple)
@@ -50,8 +76,8 @@ static void ApplyExtraGangColors()
     {
         CZoneInfo& z = ZoneInfoArray[i];
 
-        // Do not overwrite a flashing zone during an active gang war
-        if ((z.Flags1 & 0x03) == 2) continue;
+        // Do not overwrite a flashing zone (RadarMode == 2) during an active gang war
+        if (GetRadarMode(z.Flags1) == 2) continue;
 
         bool hasExtraGang = false;
         for (int g = 3; g < 8; ++g)
@@ -90,7 +116,7 @@ static void ApplyExtraGangColors()
             if (alpha < 45) alpha = 45;
             z.A = (uint8_t)alpha;
 
-            z.Flags1 = (uint8_t)((z.Flags1 & ~0x03) | 1); // RadarMode = 1 (semi-transparent box)
+            SetRadarMode(z.Flags1, 1); // RadarMode = 1 -> solid semi-transparent box
         }
     }
 }
