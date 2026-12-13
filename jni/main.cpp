@@ -76,48 +76,43 @@ static void ApplyExtraGangColors()
     {
         CZoneInfo& z = ZoneInfoArray[i];
 
-        // Do not overwrite a flashing zone (RadarMode == 2) during an active gang war
-        if (GetRadarMode(z.Flags1) == 2) continue;
-
+        // Only touch zones that have at least one "extra" gang (Rifa..Aztecas);
+        // vanilla FillZonesWithGangColours already handles Ballas/Grove/Vagos-only zones.
         bool hasExtraGang = false;
         for (int g = 3; g < 8; ++g)
         {
-            if (z.GangDensity[g] > 0)
-            {
-                hasExtraGang = true;
-                break;
-            }
+            if (z.GangDensity[g] > 0) { hasExtraGang = true; break; }
         }
         if (!hasExtraGang) continue;
 
-        uint32_t totalStrength = 0;
+        // Use the DOMINANT gang's pure, vivid color. The old weighted-average blend
+        // turned multi-gang zones into a muddy grey (e.g. Ballas+Grove -> (100,100,100)),
+        // which is the "too clear / not light" look. The strongest gang's full color is
+        // bright and unmistakable on the radar.
         uint32_t maxStrength = 0;
-        uint32_t rSum = 0, gSum = 0, bSum = 0;
-
+        int      dominantGang = 0;
         for (int g = 0; g < 8; ++g)
         {
             uint32_t d = z.GangDensity[g];
-            if (d == 0) continue;
-            totalStrength += d;
-            if (d > maxStrength) maxStrength = d;
-            rSum += d * kGangRGB[g][0];
-            gSum += d * kGangRGB[g][1];
-            bSum += d * kGangRGB[g][2];
+            if (d > maxStrength) { maxStrength = d; dominantGang = g; }
         }
+        if (maxStrength == 0) continue;
 
-        if (totalStrength > 0)
-        {
-            z.R = (uint8_t)(rSum / totalStrength);
-            z.G = (uint8_t)(gSum / totalStrength);
-            z.B = (uint8_t)(bSum / totalStrength);
+        z.R = kGangRGB[dominantGang][0];
+        z.G = kGangRGB[dominantGang][1];
+        z.B = kGangRGB[dominantGang][2];
 
-            uint32_t alpha = maxStrength * 3;
-            if (alpha > 120) alpha = 120;
-            if (alpha < 45) alpha = 45;
-            z.A = (uint8_t)alpha;
+        // Much more opaque than before (was clamp(maxStrength*3, 45, 120)) so the
+        // territory reads clearly instead of being barely-visible.
+        uint32_t alpha = maxStrength * 3 + 100;
+        if (alpha > 200) alpha = 200;
+        if (alpha < 140) alpha = 140;
+        z.A = (uint8_t)alpha;
 
-            SetRadarMode(z.Flags1, 1); // RadarMode = 1 -> solid semi-transparent box
-        }
+        // Force a STEADY solid box (RadarMode == 1). We deliberately overwrite
+        // RadarMode == 2 (the flashing war-target "icon") too, so extra-gang zones
+        // never blink on/off - they stay as a solid, readable territory patch.
+        SetRadarMode(z.Flags1, 1);
     }
 }
 
