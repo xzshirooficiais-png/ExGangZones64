@@ -57,6 +57,21 @@ static const uint8_t kGangRGB[8][3] = {
     {   0, 215, 235 }, // 7: Varrios Los Aztecas (Cyan)
 };
 
+// eRadarSprite values for the gang territory blip icons (radar_gangB..radar_gangG).
+// Vanilla assigns one of these sprites to the gang-war attack blip in
+// CGangWars::StartDefensiveGangWar, and CRadar::DrawRadarSprite both draws the icon
+// on the radar/map and adds a named row ("LG_58".."LG_62") to the bottom-left map
+// legend. Suppressing them makes gang zones show ONLY as semi-transparent territory
+// boxes - no blip icon, no legend entry.
+enum
+{
+    kRadarSprite_GangB = 58, // Ballas
+    kRadarSprite_GangP = 59,
+    kRadarSprite_GangY = 60, // Vagos / Da Nang Boys
+    kRadarSprite_GangN = 61,
+    kRadarSprite_GangG = 62, // Grove Street
+};
+
 static uintptr_t pGTASA = 0;
 static void* hGTASA = nullptr;
 
@@ -76,43 +91,55 @@ static void ApplyExtraGangColors()
     {
         CZoneInfo& z = ZoneInfoArray[i];
 
+        // Preserve flashing war-target zones (RadarMode == 2) - vanilla blinks them
+        // during an active gang war, so leave them untouched.
+        if (GetRadarMode(z.Flags1) == 2) continue;
+
         // Only touch zones that have at least one "extra" gang (Rifa..Aztecas);
         // vanilla FillZonesWithGangColours already handles Ballas/Grove/Vagos-only zones.
         bool hasExtraGang = false;
         for (int g = 3; g < 8; ++g)
         {
-            if (z.GangDensity[g] > 0) { hasExtraGang = true; break; }
+            if (z.GangDensity[g] > 0)
+            {
+                hasExtraGang = true;
+                break;
+            }
         }
         if (!hasExtraGang) continue;
 
-        // Use the DOMINANT gang's pure, vivid color. The old weighted-average blend
-        // turned multi-gang zones into a muddy grey (e.g. Ballas+Grove -> (100,100,100)),
-        // which is the "too clear / not light" look. The strongest gang's full color is
-        // bright and unmistakable on the radar.
+        // Weighted-average blend of every gang present, so a contested zone shows a
+        // mix of the contesting gangs' colors rather than only the strongest one.
+        uint32_t totalStrength = 0;
         uint32_t maxStrength = 0;
-        int      dominantGang = 0;
+        uint32_t rSum = 0, gSum = 0, bSum = 0;
+
         for (int g = 0; g < 8; ++g)
         {
             uint32_t d = z.GangDensity[g];
-            if (d > maxStrength) { maxStrength = d; dominantGang = g; }
+            if (d == 0) continue;
+            totalStrength += d;
+            if (d > maxStrength) maxStrength = d;
+            rSum += d * kGangRGB[g][0];
+            gSum += d * kGangRGB[g][1];
+            bSum += d * kGangRGB[g][2];
         }
-        if (maxStrength == 0) continue;
 
-        z.R = kGangRGB[dominantGang][0];
-        z.G = kGangRGB[dominantGang][1];
-        z.B = kGangRGB[dominantGang][2];
+        if (totalStrength > 0)
+        {
+            z.R = (uint8_t)(rSum / totalStrength);
+            z.G = (uint8_t)(gSum / totalStrength);
+            z.B = (uint8_t)(bSum / totalStrength);
 
-        // Much more opaque than before (was clamp(maxStrength*3, 45, 120)) so the
-        // territory reads clearly instead of being barely-visible.
-        uint32_t alpha = maxStrength * 3 + 100;
-        if (alpha > 200) alpha = 200;
-        if (alpha < 140) alpha = 140;
-        z.A = (uint8_t)alpha;
+            // Semi-transparent: scales with the strongest gang's density, clamped to a
+            // subtle 45..120 range so the territory box stays soft over the map.
+            uint32_t alpha = maxStrength * 3;
+            if (alpha > 120) alpha = 120;
+            if (alpha < 45) alpha = 45;
+            z.A = (uint8_t)alpha;
 
-        // Force a STEADY solid box (RadarMode == 1). We deliberately overwrite
-        // RadarMode == 2 (the flashing war-target "icon") too, so extra-gang zones
-        // never blink on/off - they stay as a solid, readable territory patch.
-        SetRadarMode(z.Flags1, 1);
+            SetRadarMode(z.Flags1, 1); // RadarMode = 1 -> solid semi-transparent box
+        }
     }
 }
 
@@ -148,6 +175,19 @@ DECL_HOOKv(DrawRadarGangOverlay, bool inMenu)
     g_bInRadarOverlay = false;
 }
 
+// CRadar::DrawRadarSprite draws a single blip icon onto the radar/map AND registers
+// it in the map legend (it calls AddBlipToLegendList internally). Skipping the gang
+// sprites (58..62) therefore removes BOTH the gang blip icon on the radar and the
+// "gang name + icon" row in the bottom-left map legend. Other blips (School,
+// Ammu-Nation, Safehouse, ...) are unaffected, and the territory boxes from
+// DrawRadarGangOverlay still render normally.
+DECL_HOOKv(DrawRadarSprite, int spriteId, float x, float y, unsigned char alpha)
+{
+    if (spriteId >= kRadarSprite_GangB && spriteId <= kRadarSprite_GangG)
+        return; // gang territory sprite -> suppress icon + legend entry
+    DrawRadarSprite(spriteId, x, y, alpha);
+}
+
 ON_MOD_LOAD()
 {
     logger->SetTag("ExGangZones64");
@@ -167,10 +207,14 @@ ON_MOD_LOAD()
     uintptr_t fnFill = (uintptr_t)aml->GetSym(hGTASA, "_ZN9CTheZones24FillZonesWithGangColoursEb");
     uintptr_t fnCanStart = (uintptr_t)aml->GetSym(hGTASA, "_ZN9CGangWars26CanPlayerStartAGangWarHereEP9CZoneInfo");
     uintptr_t fnDrawOverlay = (uintptr_t)aml->GetSym(hGTASA, "_ZN6CRadar20DrawRadarGangOverlayEb");
+    // Optional: suppresses gang blip icons + legend entries. Resolved by exact mangled
+    // name (CRadar::DrawRadarSprite(eRadarSprite, float, float, unsigned char)). If this
+    // build strips the symbol, the boxes still work; only icon suppression is skipped.
+    uintptr_t fnDrawSprite = (uintptr_t)aml->GetSym(hGTASA, "_ZN6CRadar15DrawRadarSpriteE12eRadarSpriteffh");
 
-    logger->Info("Resolved: arr=%p cnt=%p active=%p fill=%p can=%p draw=%p",
+    logger->Info("Resolved: arr=%p cnt=%p active=%p fill=%p can=%p draw=%p sprite=%p",
                  ZoneInfoArray, TotalNumberOfZoneInfos, pGangWarsActive,
-                 (void*)fnFill, (void*)fnCanStart, (void*)fnDrawOverlay);
+                 (void*)fnFill, (void*)fnCanStart, (void*)fnDrawOverlay, (void*)fnDrawSprite);
 
     if (!ZoneInfoArray || !TotalNumberOfZoneInfos || !fnFill || !fnCanStart || !fnDrawOverlay)
     {
@@ -181,5 +225,15 @@ ON_MOD_LOAD()
     HOOK(FillZonesWithGangColours, fnFill);
     HOOK(CanPlayerStartAGangWarHere, fnCanStart);
     HOOK(DrawRadarGangOverlay, fnDrawOverlay);
+
+    if (fnDrawSprite)
+    {
+        HOOK(DrawRadarSprite, fnDrawSprite);
+        logger->Info("DrawRadarSprite hooked - gang blip icons & legend entries suppressed");
+    }
+    else
+    {
+        logger->Info("DrawRadarSprite symbol not found - gang icons will NOT be suppressed in this build");
+    }
     logger->Info("ExGangZones64 initialized!");
 }
