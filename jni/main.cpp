@@ -1,6 +1,7 @@
 #include <mod/amlmod.h>
 #include <mod/logger.h>
 #include <stdint.h>
+#include <stddef.h>
 
 MYMOD(net.custom.exgangzones64, ExGangZones64, 1.0, Custom)
 NEEDGAME(com.rockstargames.gtasa)
@@ -59,6 +60,19 @@ enum
     kRadarSprite_GangG = 62, // Grove Street Families
 };
 
+static const int kGangSpriteIds[] = {
+    23, // radar_LocoSyndicate
+    25, // radar_mafiaCasino
+    43, // radar_triads
+    44, // radar_triadsCasino
+    46, // radar_WOOZIE
+    kRadarSprite_GangB,
+    kRadarSprite_GangP,
+    kRadarSprite_GangY,
+    kRadarSprite_GangN,
+    kRadarSprite_GangG,
+};
+
 typedef const uint8_t* (*GetBlipName_t)(int);
 static GetBlipName_t pGetBlipName = nullptr;
 
@@ -67,24 +81,25 @@ static inline bool SpriteHasBlipName(int s)
     return s >= 3 && s <= 63 && s != 4 && s != 56;
 }
 
-static bool GangKeywordIn(const uint8_t* text)
+static bool ContainsGangKeyword(const char* text, size_t maxLen)
 {
     if (!text || !text[0]) return false;
     static const char* kWords[] = {
-        "ballas", "grove", "families", "vagos", "rifa", "triad",
-        "mafia", "aztec", "danang", "da nang", "loco", "syndicate", "varrio"
+        "radar_gang", "ballas", "grove", "families", "vagos", "rifa",
+        "triad", "mafia", "aztec", "danang", "da nang", "loco",
+        "syndicate", "varrio", "woozie"
     };
-    for (size_t i = 0; i < 64 && text[i]; ++i)
+    for (size_t i = 0; i < maxLen && text[i]; ++i)
     {
         for (const char* w : kWords)
         {
             size_t j = 0;
             for (; w[j]; ++j)
             {
-                uint8_t c = text[i + j];
+                char c = text[i + j];
                 if (!c) break;
-                if (c >= 'A' && c <= 'Z') c = (uint8_t)(c + 32);
-                if (c != (uint8_t)w[j]) break;
+                if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+                if (c != w[j]) break;
             }
             if (w[j] == 0) return true;
         }
@@ -92,19 +107,31 @@ static bool GangKeywordIn(const uint8_t* text)
     return false;
 }
 
+static bool EqualsIgnoreCaseN(const char* a, const char* b, size_t n)
+{
+    if (!a || !b) return false;
+    for (size_t i = 0; i < n; ++i)
+    {
+        char ca = a[i];
+        char cb = b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = (char)(ca + 32);
+        if (cb >= 'A' && cb <= 'Z') cb = (char)(cb + 32);
+        if (ca != cb) return false;
+        if (ca == 0) return true;
+    }
+    return true;
+}
+
 static bool IsGangSprite(int spriteId)
 {
-    switch (spriteId)
+    for (int id : kGangSpriteIds)
     {
-        case 23: case 25: case 43: case 44: case 46:      // Syndicate, Mafia Casino, Triads, Triads Casino, Woozie
-        case kRadarSprite_GangB: case kRadarSprite_GangP: case kRadarSprite_GangY:
-        case kRadarSprite_GangN: case kRadarSprite_GangG:  // Gang territory icons (58..62)
-            return true;
+        if (spriteId == id) return true;
     }
     if (pGetBlipName && SpriteHasBlipName(spriteId))
     {
         const uint8_t* name = pGetBlipName(spriteId);
-        if (name && name[0] && GangKeywordIn(name))
+        if (name && name[0] && ContainsGangKeyword((const char*)name, 64))
             return true;
     }
     return false;
@@ -117,6 +144,87 @@ static CZoneInfo* ZoneInfoArray = nullptr;
 static uint16_t* TotalNumberOfZoneInfos = nullptr;
 static bool* pGangWarsActive = nullptr;
 static bool g_bInRadarOverlay = false;
+
+static uintptr_t g_RadarBlipSpritesBase = 0;
+static uint16_t* g_MapLegendList = nullptr;
+static uint16_t* g_MapLegendCounter = nullptr;
+
+static int g_RadarDrawDepth = 0;
+static bool g_bRadarSpritesVerified = false;
+static bool g_bRwTexNameVerified = false;
+
+// Verifies CSprite2d == 1 pointer (RwTexture*) and RwTexture::name at +0x20 on 64-bit
+// using RadarBlipSprites[0..4] (0,1 are NULL; 2..4 are loaded radar textures).
+static void EnsureRadarSpritesVerified()
+{
+    if (g_bRadarSpritesVerified || !g_RadarBlipSpritesBase) return;
+
+    const uintptr_t* arr = (const uintptr_t*)g_RadarBlipSpritesBase;
+    if (arr[0] == 0 && arr[1] == 0 && arr[2] != 0 && arr[3] != 0 && arr[4] != 0)
+    {
+        g_bRadarSpritesVerified = true;
+        const char* northName = (const char*)(arr[4] + 4 * sizeof(uintptr_t)); // RwTexture::name (+0x20 on arm64)
+        if (EqualsIgnoreCaseN(northName, "radar_north", 12))
+        {
+            g_bRwTexNameVerified = true;
+        }
+        logger->Info("RadarBlipSprites verified (texNameVerified=%d, sprite4='%.16s')",
+                     (int)g_bRwTexNameVerified, northName ? northName : "");
+    }
+}
+
+static bool ShouldSuppressSprite2d(uintptr_t self)
+{
+    if (!self) return false;
+
+    uintptr_t tex = *(const uintptr_t*)self;
+    if (!tex) return false; // untextured rect/overlay -> never suppress
+
+    EnsureRadarSpritesVerified();
+
+    if (g_bRadarSpritesVerified)
+    {
+        uintptr_t end = g_RadarBlipSpritesBase + 64 * sizeof(uintptr_t);
+        if (self >= g_RadarBlipSpritesBase && self < end && ((self - g_RadarBlipSpritesBase) % sizeof(uintptr_t)) == 0)
+        {
+            int spriteId = (int)((self - g_RadarBlipSpritesBase) / sizeof(uintptr_t));
+            if (IsGangSprite(spriteId)) return true;
+        }
+
+        const uintptr_t* arr = (const uintptr_t*)g_RadarBlipSpritesBase;
+        for (int id : kGangSpriteIds)
+        {
+            if (arr[id] && tex == arr[id]) return true;
+        }
+    }
+
+    if (g_RadarDrawDepth > 0 && g_bRwTexNameVerified)
+    {
+        const char* texName = (const char*)(tex + 4 * sizeof(uintptr_t));
+        if (ContainsGangKeyword(texName, 32))
+            return true;
+    }
+
+    return false;
+}
+
+static void FilterMapLegendList()
+{
+    if (!g_MapLegendList || !g_MapLegendCounter) return;
+    uint16_t cnt = *g_MapLegendCounter;
+    if (cnt == 0 || cnt > 175) return;
+
+    uint16_t writeIdx = 0;
+    for (uint16_t i = 0; i < cnt; ++i)
+    {
+        uint16_t id = g_MapLegendList[i];
+        if (!IsGangSprite((int)id))
+        {
+            g_MapLegendList[writeIdx++] = id;
+        }
+    }
+    *g_MapLegendCounter = writeIdx;
+}
 
 static void ApplyExtraGangColors()
 {
@@ -221,7 +329,7 @@ DECL_HOOKv(AddBlipToLegendList, uint8_t noSprite, int blipIndex)
     AddBlipToLegendList(noSprite, blipIndex);
 }
 
-// CRadar::DisplayThisBlip(int, signed char) - catches inlined DrawRadarSprite callers
+// CRadar::DisplayThisBlip(int, signed char)
 DECL_HOOKb(DisplayThisBlip, int spriteId, int8_t priority)
 {
     if (IsGangSprite(spriteId))
@@ -229,12 +337,62 @@ DECL_HOOKb(DisplayThisBlip, int spriteId, int8_t priority)
     return DisplayThisBlip(spriteId, priority);
 }
 
-// CRadar::DrawLegend(int, int, int) - extra safeguard for the pause-menu map legend
+// CRadar::DrawLegend(int, int, int)
 DECL_HOOKv(DrawLegend, int x, int y, int blipType)
 {
     if (blipType >= 0 && IsGangSprite(blipType))
         return;
     DrawLegend(x, y, blipType);
+}
+
+// CRadar::DrawBlips(float)
+DECL_HOOKv(DrawBlips, float radius)
+{
+    ++g_RadarDrawDepth;
+    DrawBlips(radius);
+    --g_RadarDrawDepth;
+    FilterMapLegendList();
+}
+
+// CRadar::DrawMap()
+DECL_HOOKv(DrawMap)
+{
+    ++g_RadarDrawDepth;
+    DrawMap();
+    --g_RadarDrawDepth;
+}
+
+// CRadar::DrawRadarMap()
+DECL_HOOKv(DrawRadarMap)
+{
+    ++g_RadarDrawDepth;
+    DrawRadarMap();
+    --g_RadarDrawDepth;
+}
+
+// CSprite2d::Draw overloads (catches inlined DrawRadarSprite/DrawLegend callers)
+DECL_HOOKv(Sprite2d_DrawRect, uintptr_t self, uintptr_t rect, uintptr_t rgba)
+{
+    if (ShouldSuppressSprite2d(self)) return;
+    Sprite2d_DrawRect(self, rect, rgba);
+}
+
+DECL_HOOKv(Sprite2d_DrawRect4Col, uintptr_t self, uintptr_t rect, uintptr_t c1, uintptr_t c2, uintptr_t c3, uintptr_t c4)
+{
+    if (ShouldSuppressSprite2d(self)) return;
+    Sprite2d_DrawRect4Col(self, rect, c1, c2, c3, c4);
+}
+
+DECL_HOOKv(Sprite2d_DrawRectUV, uintptr_t self, uintptr_t rect, uintptr_t rgba, float u1, float v1, float u2, float v2, float u3, float v3, float u4, float v4)
+{
+    if (ShouldSuppressSprite2d(self)) return;
+    Sprite2d_DrawRectUV(self, rect, rgba, u1, v1, u2, v2, u3, v3, u4, v4);
+}
+
+DECL_HOOKv(Sprite2d_DrawQuad, uintptr_t self, float x1, float y1, float x2, float y2, float x3, float y3, float x4, float y4, uintptr_t rgba)
+{
+    if (ShouldSuppressSprite2d(self)) return;
+    Sprite2d_DrawQuad(self, x1, y1, x2, y2, x3, y3, x4, y4, rgba);
 }
 
 ON_MOD_LOAD()
@@ -257,7 +415,6 @@ ON_MOD_LOAD()
     uintptr_t fnCanStart    = (uintptr_t)aml->GetSym(hGTASA, "_ZN9CGangWars26CanPlayerStartAGangWarHereEP9CZoneInfo");
     uintptr_t fnDrawOverlay = (uintptr_t)aml->GetSym(hGTASA, "_ZN6CRadar20DrawRadarGangOverlayEb");
 
-    // Mobile libGTASA.so uses (unsigned short, float, float, unsigned char) and (unsigned char, int)
     uintptr_t fnDrawSprite = (uintptr_t)aml->GetSym(hGTASA, "_ZN6CRadar15DrawRadarSpriteEtffh");
     if (!fnDrawSprite)
         fnDrawSprite = (uintptr_t)aml->GetSym(hGTASA, "_ZN6CRadar15DrawRadarSpriteE12eRadarSpriteffh");
@@ -269,12 +426,30 @@ ON_MOD_LOAD()
     uintptr_t fnDisplayBlip = (uintptr_t)aml->GetSym(hGTASA, "_ZN6CRadar15DisplayThisBlipEia");
     uintptr_t fnDrawLegend  = (uintptr_t)aml->GetSym(hGTASA, "_ZN6CRadar10DrawLegendEiii");
 
+    uintptr_t fnDrawBlips = (uintptr_t)aml->GetSym(hGTASA, "_ZN6CRadar9DrawBlipsEf");
+    if (!fnDrawBlips)
+        fnDrawBlips = (uintptr_t)aml->GetSym(hGTASA, "_ZN6CRadar9DrawBlipsEv");
+    uintptr_t fnDrawMap      = (uintptr_t)aml->GetSym(hGTASA, "_ZN6CRadar7DrawMapEv");
+    uintptr_t fnDrawRadarMap = (uintptr_t)aml->GetSym(hGTASA, "_ZN6CRadar12DrawRadarMapEv");
+
+    g_RadarBlipSpritesBase = (uintptr_t)aml->GetSym(hGTASA, "_ZN6CRadar16RadarBlipSpritesE");
+    g_MapLegendList        = (uint16_t*)aml->GetSym(hGTASA, "_ZN6CRadar13MapLegendListE");
+    g_MapLegendCounter     = (uint16_t*)aml->GetSym(hGTASA, "_ZN6CRadar16MapLegendCounterE");
+
+    uintptr_t fnSprRect     = (uintptr_t)aml->GetSym(hGTASA, "_ZN9CSprite2d4DrawERK5CRectRK5CRGBA");
+    uintptr_t fnSprRect4Col = (uintptr_t)aml->GetSym(hGTASA, "_ZN9CSprite2d4DrawERK5CRectRK5CRGBAS3_S3_S3_");
+    uintptr_t fnSprRectUV   = (uintptr_t)aml->GetSym(hGTASA, "_ZN9CSprite2d4DrawERK5CRectRK5CRGBAffffffff");
+    uintptr_t fnSprQuad     = (uintptr_t)aml->GetSym(hGTASA, "_ZN9CSprite2d4DrawEffffffffRK5CRGBA");
+
     pGetBlipName = (GetBlipName_t)aml->GetSym(hGTASA, "_ZN6CRadar11GetBlipNameE12eRadarSprite");
 
-    logger->Info("Resolved: arr=%p cnt=%p active=%p fill=%p can=%p draw=%p sprite=%p legend=%p disp=%p drawleg=%p",
+    logger->Info("Resolved: arr=%p cnt=%p active=%p fill=%p can=%p draw=%p",
                  ZoneInfoArray, TotalNumberOfZoneInfos, pGangWarsActive,
-                 (void*)fnFill, (void*)fnCanStart, (void*)fnDrawOverlay,
-                 (void*)fnDrawSprite, (void*)fnAddLegend, (void*)fnDisplayBlip, (void*)fnDrawLegend);
+                 (void*)fnFill, (void*)fnCanStart, (void*)fnDrawOverlay);
+    logger->Info("Radar/Sprite: spr=%p leg=%p disp=%p drawleg=%p blips=%p map=%p rmap=%p rbs=%p sRect=%p sUV=%p sQuad=%p",
+                 (void*)fnDrawSprite, (void*)fnAddLegend, (void*)fnDisplayBlip, (void*)fnDrawLegend,
+                 (void*)fnDrawBlips, (void*)fnDrawMap, (void*)fnDrawRadarMap,
+                 (void*)g_RadarBlipSpritesBase, (void*)fnSprRect, (void*)fnSprRectUV, (void*)fnSprQuad);
 
     if (!ZoneInfoArray || !TotalNumberOfZoneInfos || !fnFill || !fnCanStart || !fnDrawOverlay)
     {
@@ -286,26 +461,19 @@ ON_MOD_LOAD()
     HOOK(CanPlayerStartAGangWarHere, fnCanStart);
     HOOK(DrawRadarGangOverlay, fnDrawOverlay);
 
-    if (fnDrawSprite)
-    {
-        HOOK(DrawRadarSprite, fnDrawSprite);
-        logger->Info("DrawRadarSprite hooked - gang blip icons suppressed");
-    }
-    if (fnAddLegend)
-    {
-        HOOK(AddBlipToLegendList, fnAddLegend);
-        logger->Info("AddBlipToLegendList hooked - gang legend entries suppressed");
-    }
-    if (fnDisplayBlip)
-    {
-        HOOK(DisplayThisBlip, fnDisplayBlip);
-        logger->Info("DisplayThisBlip hooked - gang blip visibility suppressed");
-    }
-    if (fnDrawLegend)
-    {
-        HOOK(DrawLegend, fnDrawLegend);
-        logger->Info("DrawLegend hooked - gang legend rendering suppressed");
-    }
+    if (fnDrawSprite)  HOOK(DrawRadarSprite, fnDrawSprite);
+    if (fnAddLegend)   HOOK(AddBlipToLegendList, fnAddLegend);
+    if (fnDisplayBlip) HOOK(DisplayThisBlip, fnDisplayBlip);
+    if (fnDrawLegend)  HOOK(DrawLegend, fnDrawLegend);
+
+    if (fnDrawBlips)    HOOK(DrawBlips, fnDrawBlips);
+    if (fnDrawMap)      HOOK(DrawMap, fnDrawMap);
+    if (fnDrawRadarMap) HOOK(DrawRadarMap, fnDrawRadarMap);
+
+    if (fnSprRect)     HOOK(Sprite2d_DrawRect, fnSprRect);
+    if (fnSprRect4Col) HOOK(Sprite2d_DrawRect4Col, fnSprRect4Col);
+    if (fnSprRectUV)   HOOK(Sprite2d_DrawRectUV, fnSprRectUV);
+    if (fnSprQuad)     HOOK(Sprite2d_DrawQuad, fnSprQuad);
 
     logger->Info("ExGangZones64 initialized!");
 }
