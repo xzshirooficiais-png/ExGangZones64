@@ -26,14 +26,6 @@ struct CZoneInfo
 #pragma pack(pop)
 static_assert(sizeof(CZoneInfo) == 0x11, "CZoneInfo must be 17 bytes");
 
-// --- RadarMode helpers -------------------------------------------------------
-// RadarMode occupies bits 5..6 of Flags1. The previous code masked 0x03 (the low
-// bits of PopType) instead of 0x60, which corrupted PopType and left RadarMode at
-// whatever vanilla FillZonesWithGangColours had set it to. Vanilla computes
-// RadarMode only from Ballas+Grove+Vagos density, so any zone that has *only* an
-// extra gang ended up with RadarMode == 0 -> CRadar::DrawRadarGangOverlay skipped
-// it (`if (!info->RadarMode ...) continue;`) and no box was ever drawn. Using the
-// correct mask makes the extra-gang zones actually render.
 static const uint8_t kRadarMode_Shift = 5;
 static const uint8_t kRadarMode_Mask  = 0x60; // bits 5..6
 
@@ -60,44 +52,27 @@ static const uint8_t kGangRGB[8][3] = {
 // eRadarSprite values for the gang territory blip icons (radar_gangB..radar_gangG).
 enum
 {
-    kRadarSprite_GangB = 58, // Ballas
-    kRadarSprite_GangP = 59,
-    kRadarSprite_GangY = 60, // Vagos / Da Nang Boys
-    kRadarSprite_GangN = 61,
-    kRadarSprite_GangG = 62, // Grove Street
+    kRadarSprite_GangB = 58, // Varrios Los Aztecas
+    kRadarSprite_GangP = 59, // Ballas
+    kRadarSprite_GangY = 60, // Los Santos Vagos / Da Nang Boys
+    kRadarSprite_GangN = 61, // San Fierro Rifa
+    kRadarSprite_GangG = 62, // Grove Street Families
 };
 
-// --- Gang blip detection -----------------------------------------------------
-// Gang zones must show ONLY as semi-transparent territory boxes: no gang blip icon on
-// the radar/map, and no "gang name + icon" row in the bottom-left map legend.
-//
-// Gang blips are NOT a single fixed sprite set. Vanilla uses the GANGB..GANGG squares
-// (58..62) for the war attack blip, but the pause-menu legend also surfaces gang-named
-// blips whose text ("MAFIA", "TRIADS", "LOCO", "VARRIOS LOS AZTECAS", "SAN FIERRO
-// RIFA", ...) comes from CRadar::GetBlipName(sprite). So instead of guessing sprite IDs
-// we ask GetBlipName for the blip's name and suppress it when the name contains a gang
-// keyword. This catches every gang blip regardless of which sprite it uses.
-
-// CRadar::GetBlipName (static) -> const GxtChar* (GxtChar is uint8_t; 8-bit ASCII for
-// English text). Resolved at load; may be null if the symbol is stripped.
 typedef const uint8_t* (*GetBlipName_t)(int);
 static GetBlipName_t pGetBlipName = nullptr;
 
-// GetBlipName's switch hits `break` (no valid return) for the structural sprites
-// NONE(0)/WHITE(1)/CENTRE(2)/NORTH(4)/LIGHT(56)/TORENO(64). We must NOT call it on
-// those - the returned pointer is undefined and reading it could crash.
 static inline bool SpriteHasBlipName(int s)
 {
-    return s >= 3 && s <= 63 && s != 4 && s != 56; // allows 3, 5..55, 57..63
+    return s >= 3 && s <= 63 && s != 4 && s != 56;
 }
 
-// Case-insensitive substring test on 8-bit GXT text: does it contain a gang keyword?
 static bool GangKeywordIn(const uint8_t* text)
 {
     if (!text || !text[0]) return false;
     static const char* kWords[] = {
-        "ballas", "grove", "vagos", "rifa", "triad", "mafia",
-        "aztec", "danang", "da nang", "loco", "syndicate", "varrio"
+        "ballas", "grove", "families", "vagos", "rifa", "triad",
+        "mafia", "aztec", "danang", "da nang", "loco", "syndicate", "varrio"
     };
     for (size_t i = 0; i < 64 && text[i]; ++i)
     {
@@ -107,26 +82,23 @@ static bool GangKeywordIn(const uint8_t* text)
             for (; w[j]; ++j)
             {
                 uint8_t c = text[i + j];
-                if (!c) break;              // end of blip name before keyword ends
+                if (!c) break;
                 if (c >= 'A' && c <= 'Z') c = (uint8_t)(c + 32);
                 if (c != (uint8_t)w[j]) break;
             }
-            if (w[j] == 0) return true;     // whole keyword matched at position i
+            if (w[j] == 0) return true;
         }
     }
     return false;
 }
 
-// True if the given radar sprite is a gang blip: either a known gang/faction sprite
-// (fast path, no GetBlipName call - also the fallback when pGetBlipName is null), or any
-// sprite whose GetBlipName text contains a gang keyword (catches custom gang blips).
 static bool IsGangSprite(int spriteId)
 {
     switch (spriteId)
     {
         case 23: case 25: case 43: case 44: case 46:      // Syndicate, Mafia Casino, Triads, Triads Casino, Woozie
         case kRadarSprite_GangB: case kRadarSprite_GangP: case kRadarSprite_GangY:
-        case kRadarSprite_GangN: case kRadarSprite_GangG:  // gang territory squares
+        case kRadarSprite_GangN: case kRadarSprite_GangG:  // Gang territory icons (58..62)
             return true;
     }
     if (pGetBlipName && SpriteHasBlipName(spriteId))
@@ -157,12 +129,8 @@ static void ApplyExtraGangColors()
     {
         CZoneInfo& z = ZoneInfoArray[i];
 
-        // Preserve flashing war-target zones (RadarMode == 2) - vanilla blinks them
-        // during an active gang war, so leave them untouched.
         if (GetRadarMode(z.Flags1) == 2) continue;
 
-        // Only touch zones that have at least one "extra" gang (Rifa..Aztecas);
-        // vanilla FillZonesWithGangColours already handles Ballas/Grove/Vagos-only zones.
         bool hasExtraGang = false;
         for (int g = 3; g < 8; ++g)
         {
@@ -174,8 +142,6 @@ static void ApplyExtraGangColors()
         }
         if (!hasExtraGang) continue;
 
-        // Weighted-average blend of every gang present, so a contested zone shows a
-        // mix of the contesting gangs' colors rather than only the strongest one.
         uint32_t totalStrength = 0;
         uint32_t maxStrength = 0;
         uint32_t rSum = 0, gSum = 0, bSum = 0;
@@ -197,14 +163,12 @@ static void ApplyExtraGangColors()
             z.G = (uint8_t)(gSum / totalStrength);
             z.B = (uint8_t)(bSum / totalStrength);
 
-            // Semi-transparent: scales with the strongest gang's density, clamped to a
-            // subtle 45..120 range so the territory box stays soft over the map.
             uint32_t alpha = maxStrength * 3;
             if (alpha > 120) alpha = 120;
             if (alpha < 45) alpha = 45;
             z.A = (uint8_t)alpha;
 
-            SetRadarMode(z.Flags1, 1); // RadarMode = 1 -> solid semi-transparent box
+            SetRadarMode(z.Flags1, 1);
         }
     }
 }
@@ -241,30 +205,36 @@ DECL_HOOKv(DrawRadarGangOverlay, bool inMenu)
     g_bInRadarOverlay = false;
 }
 
-// CRadar::DrawRadarSprite draws a single blip icon onto the radar/map AND registers it
-// in the map legend (it calls AddBlipToLegendList internally). Skipping a gang blip here
-// therefore removes BOTH its radar/map icon and its "gang name + icon" row in the
-// bottom-left legend. Detection is name-based (IsGangSprite) so it catches every gang
-// blip - the territory squares AND the faction/custom gang blips (MAFIA, TRIADS, LOCO,
-// AZTECAS, RIFA, ...). Other blips (School, Ammu-Nation, Safehouse, ...) are unaffected,
-// and the territory boxes from DrawRadarGangOverlay still render normally.
-DECL_HOOKv(DrawRadarSprite, int spriteId, float x, float y, unsigned char alpha)
+// CRadar::DrawRadarSprite(unsigned short, float, float, unsigned char)
+DECL_HOOKv(DrawRadarSprite, uint16_t spriteId, float x, float y, uint8_t alpha)
 {
-    if (IsGangSprite(spriteId))
-        return; // gang blip -> suppress icon + legend entry
+    if (IsGangSprite((int)spriteId))
+        return;
     DrawRadarSprite(spriteId, x, y, alpha);
 }
 
-// Backup for the legend: AddBlipToLegendList is what inserts a sprite into the legend
-// list (MapLegendList). When noSprite == false the second arg IS the sprite id. Skipping
-// gang sprites here keeps them out of the legend with no gaps (entries never enter the
-// list) even if DrawRadarSprite could not be hooked - in that case the radar icon still
-// shows, but the legend stays clean.
-DECL_HOOKv(AddBlipToLegendList, bool noSprite, int blipIndex)
+// CRadar::AddBlipToLegendList(unsigned char, int)
+DECL_HOOKv(AddBlipToLegendList, uint8_t noSprite, int blipIndex)
 {
     if (!noSprite && IsGangSprite(blipIndex))
         return;
     AddBlipToLegendList(noSprite, blipIndex);
+}
+
+// CRadar::DisplayThisBlip(int, signed char) - catches inlined DrawRadarSprite callers
+DECL_HOOKb(DisplayThisBlip, int spriteId, int8_t priority)
+{
+    if (IsGangSprite(spriteId))
+        return false;
+    return DisplayThisBlip(spriteId, priority);
+}
+
+// CRadar::DrawLegend(int, int, int) - extra safeguard for the pause-menu map legend
+DECL_HOOKv(DrawLegend, int x, int y, int blipType)
+{
+    if (blipType >= 0 && IsGangSprite(blipType))
+        return;
+    DrawLegend(x, y, blipType);
 }
 
 ON_MOD_LOAD()
@@ -283,22 +253,28 @@ ON_MOD_LOAD()
     TotalNumberOfZoneInfos = (uint16_t*)aml->GetSym(hGTASA, "_ZN9CTheZones22TotalNumberOfZoneInfosE");
     pGangWarsActive = (bool*)aml->GetSym(hGTASA, "_ZN9CGangWars15bGangWarsActiveE");
 
-    uintptr_t fnFill = (uintptr_t)aml->GetSym(hGTASA, "_ZN9CTheZones24FillZonesWithGangColoursEb");
-    uintptr_t fnCanStart = (uintptr_t)aml->GetSym(hGTASA, "_ZN9CGangWars26CanPlayerStartAGangWarHereEP9CZoneInfo");
+    uintptr_t fnFill        = (uintptr_t)aml->GetSym(hGTASA, "_ZN9CTheZones24FillZonesWithGangColoursEb");
+    uintptr_t fnCanStart    = (uintptr_t)aml->GetSym(hGTASA, "_ZN9CGangWars26CanPlayerStartAGangWarHereEP9CZoneInfo");
     uintptr_t fnDrawOverlay = (uintptr_t)aml->GetSym(hGTASA, "_ZN6CRadar20DrawRadarGangOverlayEb");
 
-    // Optional (icon suppression). DrawRadarSprite is the single point where a blip icon
-    // is drawn AND added to the legend; AddBlipToLegendList is the backup that keeps gang
-    // entries out of the legend list if DrawRadarSprite is stripped. GetBlipName feeds the
-    // name-based gang detection. All resolved by exact mangled names.
-    uintptr_t fnDrawSprite = (uintptr_t)aml->GetSym(hGTASA, "_ZN6CRadar15DrawRadarSpriteE12eRadarSpriteffh");
-    uintptr_t fnAddLegend  = (uintptr_t)aml->GetSym(hGTASA, "_ZN6CRadar19AddBlipToLegendListEbi");
+    // Mobile libGTASA.so uses (unsigned short, float, float, unsigned char) and (unsigned char, int)
+    uintptr_t fnDrawSprite = (uintptr_t)aml->GetSym(hGTASA, "_ZN6CRadar15DrawRadarSpriteEtffh");
+    if (!fnDrawSprite)
+        fnDrawSprite = (uintptr_t)aml->GetSym(hGTASA, "_ZN6CRadar15DrawRadarSpriteE12eRadarSpriteffh");
+
+    uintptr_t fnAddLegend = (uintptr_t)aml->GetSym(hGTASA, "_ZN6CRadar19AddBlipToLegendListEhi");
+    if (!fnAddLegend)
+        fnAddLegend = (uintptr_t)aml->GetSym(hGTASA, "_ZN6CRadar19AddBlipToLegendListEbi");
+
+    uintptr_t fnDisplayBlip = (uintptr_t)aml->GetSym(hGTASA, "_ZN6CRadar15DisplayThisBlipEia");
+    uintptr_t fnDrawLegend  = (uintptr_t)aml->GetSym(hGTASA, "_ZN6CRadar10DrawLegendEiii");
+
     pGetBlipName = (GetBlipName_t)aml->GetSym(hGTASA, "_ZN6CRadar11GetBlipNameE12eRadarSprite");
 
-    logger->Info("Resolved: arr=%p cnt=%p active=%p fill=%p can=%p draw=%p sprite=%p legend=%p blipname=%p",
+    logger->Info("Resolved: arr=%p cnt=%p active=%p fill=%p can=%p draw=%p sprite=%p legend=%p disp=%p drawleg=%p",
                  ZoneInfoArray, TotalNumberOfZoneInfos, pGangWarsActive,
                  (void*)fnFill, (void*)fnCanStart, (void*)fnDrawOverlay,
-                 (void*)fnDrawSprite, (void*)fnAddLegend, (void*)pGetBlipName);
+                 (void*)fnDrawSprite, (void*)fnAddLegend, (void*)fnDisplayBlip, (void*)fnDrawLegend);
 
     if (!ZoneInfoArray || !TotalNumberOfZoneInfos || !fnFill || !fnCanStart || !fnDrawOverlay)
     {
@@ -310,22 +286,26 @@ ON_MOD_LOAD()
     HOOK(CanPlayerStartAGangWarHere, fnCanStart);
     HOOK(DrawRadarGangOverlay, fnDrawOverlay);
 
-    // Icon suppression is best-effort: hook whichever symbols exist. The fast-path sprite
-    // set still works without GetBlipName; the name-based path (catches custom gang blips)
-    // needs it.
     if (fnDrawSprite)
     {
         HOOK(DrawRadarSprite, fnDrawSprite);
-        logger->Info("DrawRadarSprite hooked - gang blip icons & legend entries suppressed");
+        logger->Info("DrawRadarSprite hooked - gang blip icons suppressed");
     }
     if (fnAddLegend)
     {
         HOOK(AddBlipToLegendList, fnAddLegend);
-        logger->Info("AddBlipToLegendList hooked - gang legend entries filtered");
+        logger->Info("AddBlipToLegendList hooked - gang legend entries suppressed");
     }
-    if (!fnDrawSprite && !fnAddLegend)
-        logger->Info("No icon-suppression symbols found - gang icons will remain in this build");
-    if (!pGetBlipName)
-        logger->Info("GetBlipName not found - only known gang sprites (fast path) will be suppressed");
+    if (fnDisplayBlip)
+    {
+        HOOK(DisplayThisBlip, fnDisplayBlip);
+        logger->Info("DisplayThisBlip hooked - gang blip visibility suppressed");
+    }
+    if (fnDrawLegend)
+    {
+        HOOK(DrawLegend, fnDrawLegend);
+        logger->Info("DrawLegend hooked - gang legend rendering suppressed");
+    }
+
     logger->Info("ExGangZones64 initialized!");
 }
